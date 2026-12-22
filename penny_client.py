@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import json
 import threading
-from urllib.error import HTTPError, URLError
-from urllib.request import HTTPRedirectHandler, Request, build_opener
+from urllib.error import URLError
+
+from hermes_cli.plugin_provider_requests import ProviderNotSignedIn
 
 MCP_URL = "https://app.mypenny.ai/mcp"
+INGEST_URL = "https://engine.mypenny.ai/api/ingestTranscript"
 MAX_RESPONSE_BYTES = 2 * 1024 * 1024
 
 
@@ -15,11 +17,9 @@ class PennyError(RuntimeError):
     """Safe to display: never carries a token, server body, or memory content."""
 
 
-class NoRedirect(HTTPRedirectHandler):
-    def redirect_request(self, req, fp, code, msg, headers, newurl):
-        if fp is not None:
-            fp.close()
-        raise PennyError("Penny redirected the request; reconnect before retrying.")
+def _default_request(method, url, *, json, headers, timeout):
+    from hermes_cli.plugin_provider_requests import credentialed_provider_request
+    return credentialed_provider_request("mypenny", method, url, json=json, headers=headers, timeout=timeout)
 
 
 def unpack_result(result):
@@ -44,25 +44,56 @@ def unpack_result(result):
 
 
 class PennyClient:
-    def __init__(self, token_source, *, opener=None, timeout=8):
-        self._token_source = token_source
-        self._opener = opener or build_opener(NoRedirect())
+    def __init__(self, request=_default_request, *, mcp_url=MCP_URL, timeout=8):
+        self._request = request
+        self._mcp_url = mcp_url
         self._timeout = timeout
         self._lock = threading.Lock()
         self._next_id = 0
         self._initialized = False
         self._session = None
 
+    def reset_session(self):
+        """Forget the MCP session so the next call starts a new one under the current sign-in."""
+        self._session = None
+        self._initialized = False
+
+    def _post(self, url, payload, headers):
+        try:
+            response = self._request("POST", url, json=payload, headers=headers, timeout=self._timeout)
+        except ProviderNotSignedIn:
+            self.reset_session()
+            raise
+        except (URLError, OSError, TimeoutError):
+            raise PennyError("Penny could not be reached. Retry when connected.") from None
+        except Exception:
+            raise PennyError("Penny request failed. Retry when connected.") from None
+        if 300 <= response.status < 400:
+            raise PennyError("Penny redirected the request")
+        if response.status in (401, 403):
+            self.reset_session()
+            raise PennyError("Penny authorization failed. Run: hermes auth add penny:mypenny")
+        if len(response.body) > MAX_RESPONSE_BYTES:
+            raise PennyError("Penny returned more data than this plugin can accept.")
+        return response
+
+    def ingest(self, payload):
+        response = self._post(INGEST_URL, payload, {
+            "Content-Type": "application/json", "Accept": "application/json",
+            "User-Agent": "penny-hermes/0.2.0",
+        })
+        try:
+            body = json.loads(response.body)
+        except (ValueError, TypeError, UnicodeError):
+            body = None
+        return response.status, response.headers, body
+
     def _rpc(self, method, params, *, notification=False):
-        token = self._token_source()
-        if not isinstance(token, str) or not token or token.startswith("mpt_"):
-            raise PennyError("Connect Penny using this plugin's OAuth login.")
         headers = {
-            "Authorization": "Bearer " + token,
             "Content-Type": "application/json",
             "Accept": "application/json, text/event-stream",
             "MCP-Protocol-Version": "2025-03-26",
-            "User-Agent": "penny-hermes/0.1.0",
+            "User-Agent": "penny-hermes/0.2.0",
         }
         if self._session:
             headers["Mcp-Session-Id"] = self._session
@@ -70,22 +101,13 @@ class PennyClient:
         if not notification:
             self._next_id += 1
             payload["id"] = self._next_id
-        request = Request(MCP_URL, data=json.dumps(payload).encode(), headers=headers, method="POST")
-        try:
-            with self._opener.open(request, timeout=self._timeout) as response:
-                self._session = response.headers.get("Mcp-Session-Id", self._session)
-                raw = response.read(MAX_RESPONSE_BYTES + 1)
-                content_type = response.headers.get("Content-Type", "")
-        except HTTPError as exc:
-            code = exc.code
-            exc.close()
-            if code in (401, 403):
-                raise PennyError("Penny authorization failed. Run this plugin's login again.") from None
-            raise PennyError(f"Penny request failed (HTTP {code}).") from None
-        except (URLError, OSError, TimeoutError):
-            raise PennyError("Penny could not be reached. Retry when connected.") from None
-        if len(raw) > MAX_RESPONSE_BYTES:
-            raise PennyError("Penny returned more data than this plugin can accept.")
+        response = self._post(self._mcp_url, payload, headers)
+        if response.status >= 400:
+            raise PennyError(f"Penny request failed (HTTP {response.status}).")
+        response_headers = {key.lower(): value for key, value in response.headers.items()}
+        self._session = response_headers.get("mcp-session-id", self._session)
+        raw = response.body
+        content_type = response_headers.get("content-type", "")
         if notification:
             return None
         try:
@@ -115,7 +137,7 @@ class PennyClient:
             if not self._initialized:
                 result = self._rpc("initialize", {
                     "protocolVersion": "2025-03-26", "capabilities": {},
-                    "clientInfo": {"name": "penny-hermes", "version": "0.1.0"},
+                    "clientInfo": {"name": "penny-hermes", "version": "0.2.0"},
                 })
                 if not isinstance(result, dict) or result.get("protocolVersion") != "2025-03-26":
                     raise PennyError("Penny negotiated an unsupported MCP version.")

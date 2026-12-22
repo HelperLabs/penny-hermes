@@ -1,15 +1,23 @@
 manifest_version: 2
 name: penny
-version: 0.1.0
+version: 0.2.0
 description: "Use your Penny core memory and private notes in Hermes."
 author: Helper Labs
 license: MIT
 homepage: https://mypenny.ai
 kind: exclusive
-requires_hermes: ">=0.21.6"
+requires_hermes: ">=0.22.3"
 platforms: [linux, macos]
 python_dependencies: []
 requires_env: []
 provides_tools: []
 provides_hooks: []
 tags: [memory, penny]
+optional_env: [PENNY_OAUTH_CLIENT_ID]
+oauth:
+  - id: mypenny
+    authorize_url: https://clerk.mypenny.ai/oauth/authorize
+    token_url: https://clerk.mypenny.ai/oauth/token
+    scopes: [openid, profile, email, offline_access]
+    client_id_env: PENNY_OAUTH_CLIENT_ID
+    hosts: [app.mypenny.ai, engine.mypenny.ai]

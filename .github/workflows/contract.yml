@@ -1,0 +1,88 @@
+name: Contract checks
+
+on:
+  schedule:
+    - cron: '0 9 * * 1'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  tests:
+    name: Hermes ${{ matrix.hermes }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      issues: write
+    strategy:
+      fail-fast: false
+      matrix:
+        hermes: [main, v0.22.3]
+    env:
+      HERMES_HOME: ${{ runner.temp }}/penny-contract-home
+      PYTHONPATH: ${{ github.workspace }}/hermes-agent
+      PENNY_LIVE: '0'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: penny-hermes
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: NousResearch/hermes-agent
+          ref: ${{ matrix.hermes }}
+          path: hermes-agent
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@v7
+        with:
+          python-version: '3.14'
+      - name: Install Hermes dependencies
+        working-directory: hermes-agent
+        run: uv sync --frozen --python 3.14
+      - name: Prepare isolated Hermes home
+        run: mkdir -p "$HERMES_HOME"
+      - name: Run provider suite
+        working-directory: penny-hermes
+        run: ../hermes-agent/.venv/bin/python -m unittest discover -s tests -v
+      - name: Validate plugin
+        working-directory: penny-hermes
+        run: ../hermes-agent/.venv/bin/python -m hermes_cli.main plugins validate "$PWD"
+      - name: Open failure issue
+        if: failure()
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          HERMES_REF: ${{ matrix.hermes }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          gh issue create --title "Contract check failed $(date -u +%F)" \
+            --body "Hermes $HERMES_REF contract job failed. Review the run: $RUN_URL. Do not paste credentials or memory content into this issue."
+
+  live:
+    name: Public Penny contract
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      issues: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.14'
+      - name: Run credential-free live probes
+        env:
+          PENNY_LIVE: '1'
+          HERMES_HOME: ${{ runner.temp }}/penny-live-home
+        run: python -m unittest discover -s tests -p test_contract_live.py -v
+      - name: Open failure issue
+        if: failure()
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          gh issue create --title "Contract check failed $(date -u +%F)" \
+            --body "Public Penny contract probes failed. Review the run: $RUN_URL. These probes use no credentials and make no writes."
