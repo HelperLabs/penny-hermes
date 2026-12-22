@@ -30,6 +30,12 @@ _log = logging.getLogger(__name__)
 _RECALL_TIMEOUT = 3.0
 _MAX_QUERY_CHARS = 4000
 _MAX_NOTE_CHARS = 20000
+# Retry session start while a captured turn is waiting to learn its account.
+_IDENTITY_RETRY_SECONDS = 2
+_IDENTITY_RETRY_MAX_SECONDS = 60
+# Turns held in memory because no account has ever been confirmed in this Hermes home.
+_MAX_WAITING_BYTES = 5_000_000
+_MAX_WAITING_SECONDS = 3600
 
 _SCHEMAS = [
     {"name": "penny_profile", "description": "Read your Penny core memory and assistant persona before answering from your preferences or history.",
@@ -108,6 +114,10 @@ class PennyMemoryProvider(MemoryProvider):
         self._session_id = ""
         self._profile = None
         self._account_tag = None
+        self._remembered_tag = None
+        self._waiting = []
+        self._identity_retry_at = None
+        self._identity_failures = 0
         self._profile_ready = threading.Event()
         self._profile_refresh = threading.Event()
         self._profile_delivered = False
@@ -198,6 +208,7 @@ class PennyMemoryProvider(MemoryProvider):
         # A rebuilt primary agent may supply only the current child session id.
         self._roots = penny_state.load_lineage(self._home)
         self._root = penny_state.resolve_root(self._roots, session_id)
+        self._remembered_tag = None if self._account_tag else penny_state.load_account(self._home)
         self._outbox = Outbox(self._home)
         self._sender = Sender(self)
         self._warning_callback = kwargs.get("warning_callback")
@@ -343,6 +354,7 @@ class PennyMemoryProvider(MemoryProvider):
             if self._profile_refresh.is_set():
                 # Retry enqueue after a full queue or a completing profile job.
                 self._enqueue("profile", "")
+            self._retry_identity()
             try:
                 generation, kind, session, query = self._jobs.get(timeout=0.2)
             except queue.Empty:
@@ -389,12 +401,28 @@ class PennyMemoryProvider(MemoryProvider):
                 with self._lock:
                     if kind == "profile" and generation == self._generation:
                         self._profile_ready.set()
+                    if kind == "profile" and not self._account_tag:
+                        delay = min(_IDENTITY_RETRY_MAX_SECONDS,
+                                    _IDENTITY_RETRY_SECONDS * 2 ** min(self._identity_failures, 9))
+                        self._identity_failures += 1
+                        self._identity_retry_at = time.monotonic() + delay
                     key = (generation, kind, session, query)
                     self._pending.discard(key)
                     done = self._completions.pop(key, None)
                     if done is not None:
                         done.set()
                 self._jobs.task_done()
+
+    def _retry_identity(self):
+        """Ask again who is signed in, but only while a captured turn needs the answer."""
+        with self._lock:
+            if (self._account_tag or self._identity_retry_at is None
+                    or time.monotonic() < self._identity_retry_at):
+                return
+            self._expire_waiting()
+            if self._waiting or self._outbox.oldest() is not None:
+                if self._enqueue("profile", "") is not None:
+                    self._identity_retry_at = None  # Set again if this attempt fails too.
 
     @staticmethod
     def _is_auth_error(error):
@@ -410,6 +438,9 @@ class PennyMemoryProvider(MemoryProvider):
                 self._signed_in = False
                 self._profile = None
                 self._account_tag = None
+                # The next sign-in may be someone else, so unconfirmed turns cannot wait for it.
+                self._remembered_tag = None
+                self._drop_waiting(len(self._waiting))
                 self._profile_delivered = False
                 self._profile_ready.set()
                 self._recall.clear()
@@ -450,6 +481,15 @@ class PennyMemoryProvider(MemoryProvider):
                         self._status = None
                         self._profile_refresh.set()
                     self._account_tag = tag
+                    if tag:
+                        self._remembered_tag = None
+                        self._identity_retry_at = None
+                        self._identity_failures = 0
+                        try:
+                            penny_state.save_account(self._home, tag)
+                        except OSError:
+                            _log.warning("Penny could not remember the account for the next start.")
+                        self._release_waiting()
             if (name == "penny_edit" and arguments.get("entityType") == "session"
                     and arguments.get("record") == "off" and isinstance(value, dict)
                     and value.get("offRecord") is True
@@ -572,21 +612,65 @@ class PennyMemoryProvider(MemoryProvider):
             try:
                 self._off_record.update(penny_state.mark_off_record(self._home, root))
             finally:
+                self._waiting = [item for item in self._waiting if item[2]["sessionId"] != root]
                 self._outbox.drop_session(root)
 
-    def _append_capture(self, rows, root, serial, tag):
+    def _append_capture(self, rows, root, serial, recorded_tag):
+        """Queue a turn for the account it belongs to. Call under the provider lock.
+
+        Before Penny has answered, that is the account last confirmed in this Hermes home: the
+        sender holds the batch until the account is known and drops it if it is a different one.
+        With no such account, the turn waits in memory for this process to learn it.
+        """
         if root in self._off_record:
             return
-        self._outbox.append({"batchId": batch_id(root, serial), "sessionId": root,
-                             "projectKey": f"chat://hermes/{root}", "accountTag": tag,
-                             "messages": rows, "attempts": 0})
-        self._sender.wake.set()
+        batch = {"batchId": batch_id(root, serial), "sessionId": root,
+                 "projectKey": f"chat://hermes/{root}", "accountTag": recorded_tag,
+                 "messages": rows, "attempts": 0}
+        self._release_waiting()  # Keep turns in order when an earlier disk write failed.
+        current = self._account_tag or self._remembered_tag
+        if current:
+            self._outbox.append(dict(batch, accountTag=recorded_tag or current))
+            self._sender.wake.set()
+            return
+        size = len(json.dumps(batch, separators=(",", ":")))
+        self._waiting.append((time.monotonic(), size, batch))
+        self._expire_waiting()
+        total, over = sum(item[1] for item in self._waiting), 0
+        while total > _MAX_WAITING_BYTES:
+            total -= self._waiting[over][1]
+            over += 1
+        self._drop_waiting(over)
+
+    def _drop_waiting(self, count):
+        if count:
+            del self._waiting[:count]
+            _log.warning("Penny account not confirmed; waiting turns dropped=%d", count)
+
+    def _expire_waiting(self):
+        oldest = time.monotonic() - _MAX_WAITING_SECONDS
+        self._drop_waiting(sum(item[0] < oldest for item in self._waiting))
+
+    def _release_waiting(self):
+        """Move waiting turns to the outbox now that their account is known."""
+        if not self._account_tag:
+            return
+        self._expire_waiting()
+        while self._waiting:
+            batch = self._waiting[0][2]
+            # A turn that began under a known account keeps it; the sender drops it on a mismatch.
+            try:
+                self._outbox.append(dict(batch, accountTag=batch["accountTag"] or self._account_tag))
+            except OSError:
+                _log.warning("Penny could not queue waiting turns; the next turn retries.")
+                return
+            del self._waiting[0]
 
     def sync_turn(self, user_content, assistant_content, *, session_id="", messages=None, turn_author=None):
         if not self._initialized or self._config.capture == "off" or self._stop.is_set():
             return
         with self._lock:
-            if self._signed_in is False or not self._account_tag:
+            if self._signed_in is False:
                 return
             session = session_id or self._session_id
             record = self._recorded_turn(session, user_content, capture=True)
@@ -606,11 +690,11 @@ class PennyMemoryProvider(MemoryProvider):
                 return
             if record:
                 serial = record[3]
-                tag = record[4] or self._account_tag
+                tag = record[4]
             else:
                 serial = self._capture_serial.get(root, 0) + 1
                 self._capture_serial[root] = serial
-                tag = self._account_tag
+                tag = None
             rows = turn_messages(user_content, assistant_content, messages, now_ms=int(time.time() * 1000))
             self._append_capture(rows, root, serial, tag)
             if record and self._platform in LOCAL_PLATFORMS:
@@ -623,20 +707,19 @@ class PennyMemoryProvider(MemoryProvider):
         if self._platform not in LOCAL_PLATFORMS or self._agent_context != "primary":
             return
         with self._lock:
-            if (not self._allowed or self._signed_in is False or not self._account_tag
-                    or self._root in self._off_record):
+            if not self._allowed or self._signed_in is False or self._root in self._off_record:
                 return
             serial = self._capture_serial.get(self._root, 0) + 1
             self._capture_serial[self._root] = serial
             row = dict(delegation_message(task, result), timestamp=int(time.time() * 1000))
-            self._append_capture([row], self._root, serial, self._account_tag)
+            self._append_capture([row], self._root, serial, None)
 
     def flush_now(self, timeout):
         if self._sender is None:
             return True
         deadline = time.monotonic() + max(0, timeout)
         self._sender.wake.set()
-        while self._outbox.oldest() is not None:
+        while self._waiting or self._outbox.oldest() is not None:
             remaining = deadline - time.monotonic()
             if remaining <= 0 or self._stop.is_set():
                 return False
@@ -758,6 +841,8 @@ class PennyMemoryProvider(MemoryProvider):
             self._worker.join(timeout=1)
         with self._lock:
             self._profile = None
+            self._release_waiting()
+            self._drop_waiting(len(self._waiting))
             self._account_tag = None
             self._recall.clear()
         self._status = None

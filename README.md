@@ -103,7 +103,14 @@ Unsent turns live as plaintext JSON under `<HERMES_HOME>/penny/outbox/`. The dir
 
 The queue survives restarts. A background thread sends batches and removes delivered ones. Retries reuse batch ids. Oversized batches are split; an oversized single message is dropped. Rate limits cause a wait and retry. The outbox is capped at 5 MB; the oldest queued turns are dropped when it fills. Logs contain fixed error text, ids, counts, statuses, and HTTP codes, never messages, queries, notes, credentials, or response bodies.
 
-Nothing is captured until the account tag is known. Each queued turn carries that opaque tag. The sender drops a batch when its tag differs from the current account, and Penny rejects a batch tagged for another account. Queued turns are never delivered to another account after a sign-in change. Missing sign-in stops requests and keeps the queue. Restart after signing in again.
+Each queued turn carries the opaque tag of the account it belongs to. The plugin remembers the last confirmed tag in `<HERMES_HOME>/penny/account.json` (0600).
+
+If a turn ends before Penny has answered session start, the plugin keeps it and asks again after 2 seconds, then at growing intervals up to a minute, for as long as something is waiting. Your conversation never waits for this. Where the turn is kept depends on whether Penny has confirmed an account in this Hermes home before:
+
+- **Confirmed before:** the turn goes into the outbox for that account and survives a restart. If Penny then reports a different account, the turn is dropped.
+- **Never confirmed:** the turn stays in memory until Penny confirms the account. It is dropped after an hour, when more than 5 MB is waiting (oldest first), if you are signed out, or if Hermes closes first. Closing a conversation allows up to 4.5 seconds for delivery.
+
+Dropped turns are counted in the log. The sender drops a batch when its tag differs from the current account, and Penny rejects a batch tagged for another account. Queued turns are never delivered to another account after a sign-in change. Missing sign-in stops requests and keeps the queue. Restart after signing in again.
 
 The plugin starts background recall and sender threads inside Hermes. It starts no external background service or shell process. It reads its settings, sender hints, schema cache, and outbox under the active Hermes home. It also reads that home's `config.yaml` to check for a second Penny MCP connection. It does not read credential files, browser data, or a system keychain. Hermes handles credential storage. There is no telemetry or self-updating code.
 

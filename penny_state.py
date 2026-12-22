@@ -49,6 +49,33 @@ def mark_off_record(hermes_home, root):
         return roots
 
 
+def load_account(hermes_home):
+    """The opaque id of the account Penny last confirmed here, or None."""
+    try:
+        value = json.loads((Path(hermes_home) / 'penny' / 'account.json').read_text(encoding='utf-8'))
+    except (OSError, ValueError):
+        return None
+    tag = value.get('accountTag') if isinstance(value, dict) else None
+    return tag if isinstance(tag, str) and tag else None
+
+
+def save_account(hermes_home, tag):
+    with _lock:
+        if load_account(hermes_home) == tag:
+            return
+        directory = private_directory(hermes_home)
+        fd, temporary = tempfile.mkstemp(prefix='.account-', dir=directory)
+        try:
+            with os.fdopen(fd, 'w', encoding='utf-8') as stream:
+                os.fchmod(stream.fileno(), 0o600)
+                json.dump({'accountTag': tag}, stream)
+                stream.flush()
+                os.fsync(stream.fileno())
+            os.replace(temporary, directory / 'account.json')
+        finally:
+            Path(temporary).unlink(missing_ok=True)
+
+
 _MAX_LINEAGE = 4096
 _MAX_SESSION_ID = 512
 

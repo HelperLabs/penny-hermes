@@ -41,7 +41,7 @@ Python version: 3.14.7
 | Signal alternate id bound to author; WhatsApp alternate refused | | |
 | Delegation captured locally and refused from gateways | | |
 | Queue survives restart; cap, retries, 413 split, and 429 wait | | |
-| Unknown account blocks capture; account switch refuses old batches | | |
+| Turns before the account is known wait and deliver once; account switch refuses old batches | | |
 | Off-record reply drops queue and stops session capture | | |
 | Capture off stops new turns; existing queue behavior disclosed | | |
 | Compression preserves root; new conversation changes root | | |
